@@ -1095,12 +1095,12 @@ func splitOrderSensitiveFields(fields bson.D) (bson.D, bson.D) {
 
 // splitFieldPath splits a dotted field path into its parent path and last component.
 func splitFieldPath(path string) (string, string) {
-	i := strings.LastIndexByte(path, '.')
-	if i < 0 {
+	parent, leaf, found := strings.CutLast(path, ".")
+	if !found {
 		return "", path
 	}
 
-	return path[:i], path[i+1:]
+	return parent, leaf
 }
 
 // isArrayIndex reports whether a path component is made of digits only.
