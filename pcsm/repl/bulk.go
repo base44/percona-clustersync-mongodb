@@ -996,8 +996,10 @@ func collectUpdateOps(event *UpdateEvent) updateOps {
 
 	ops := make(bson.D, 0, 3) //nolint:mnd
 
-	if len(event.UpdateDescription.UpdatedFields) != 0 {
-		ops = append(ops, bson.E{Key: "$set", Value: event.UpdateDescription.UpdatedFields})
+	updated, ordered := splitOrderSensitiveFields(event.UpdateDescription.UpdatedFields)
+
+	if len(updated) != 0 {
+		ops = append(ops, bson.E{Key: "$set", Value: updated})
 	}
 
 	if len(event.UpdateDescription.RemovedFields) != 0 {
@@ -1020,7 +1022,100 @@ func collectUpdateOps(event *UpdateEvent) updateOps {
 		ops = append(ops, bson.E{Key: "$push", Value: fields})
 	}
 
-	return updateOps{primary: ops}
+	if len(ordered) == 0 {
+		return updateOps{primary: ops}
+	}
+
+	followUp := make([]bson.D, len(ordered))
+	for i := range ordered {
+		followUp[i] = bson.D{{Key: "$set", Value: bson.D{ordered[i]}}}
+	}
+
+	return updateOps{primary: ops, followUp: followUp}
+}
+
+// splitOrderSensitiveFields separates the updated fields whose order one $set would not
+// keep. A single $set creates new fields in lexicographic order of their names, while
+// the source document holds them in the order the writer gave. Fields that share a
+// parent and are not already in that order are returned in ordered, to be applied one
+// $set at a time after the primary update, so each lands after the previous one. The
+// first field of such a group stays in rest. Groups of array indexes are left alone:
+// an index is a position, not an insertion order.
+func splitOrderSensitiveFields(fields bson.D) (bson.D, bson.D) {
+	if len(fields) < 2 { //nolint:mnd
+		return fields, nil
+	}
+
+	type group struct {
+		last      string
+		count     int
+		sensitive bool
+	}
+
+	groups := make(map[string]*group, len(fields))
+
+	for _, f := range fields {
+		parent, leaf := splitFieldPath(f.Key)
+
+		g := groups[parent]
+		if g == nil {
+			groups[parent] = &group{last: leaf, count: 1}
+
+			continue
+		}
+
+		g.count++
+		if !isArrayIndex(leaf) && !isArrayIndex(g.last) && leaf < g.last {
+			g.sensitive = true
+		} else if isArrayIndex(leaf) != isArrayIndex(g.last) {
+			g.sensitive = true
+		}
+
+		g.last = leaf
+	}
+
+	var rest, ordered bson.D
+
+	seen := make(map[string]bool, len(groups))
+
+	for _, f := range fields {
+		parent, _ := splitFieldPath(f.Key)
+		if !groups[parent].sensitive || !seen[parent] {
+			seen[parent] = true
+			rest = append(rest, f)
+
+			continue
+		}
+
+		ordered = append(ordered, f)
+	}
+
+	return rest, ordered
+}
+
+// splitFieldPath splits a dotted field path into its parent path and last component.
+func splitFieldPath(path string) (string, string) {
+	i := strings.LastIndexByte(path, '.')
+	if i < 0 {
+		return "", path
+	}
+
+	return path[:i], path[i+1:]
+}
+
+// isArrayIndex reports whether a path component is made of digits only.
+func isArrayIndex(s string) bool {
+	if s == "" {
+		return false
+	}
+
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+
+	return true
 }
 
 // collectUpdateOpsWithConflicts builds update operations for change events where one or

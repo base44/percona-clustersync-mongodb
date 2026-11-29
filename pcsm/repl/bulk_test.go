@@ -1245,3 +1245,116 @@ func TestBulkWrite_ReplacementWithDollarPrefixedFieldFallsBack(t *testing.T) {
 		}
 	}
 }
+
+func TestSplitOrderSensitiveFields(t *testing.T) {
+	t.Parallel()
+
+	fields := func(keys ...string) bson.D {
+		d := make(bson.D, len(keys))
+		for i, k := range keys {
+			d[i] = bson.E{Key: k, Value: i}
+		}
+
+		return d
+	}
+
+	keysOf := func(d bson.D) []string {
+		keys := make([]string, len(d))
+		for i, e := range d {
+			keys[i] = e.Key
+		}
+
+		return keys
+	}
+
+	tests := []struct {
+		name    string
+		in      bson.D
+		rest    []string
+		ordered []string
+	}{
+		{
+			name: "one field is left alone",
+			in:   fields("m.zeta"),
+			rest: []string{"m.zeta"},
+		},
+		{
+			name: "siblings already in name order stay in one $set",
+			in:   fields("m.alpha", "m.mid", "m.zeta"),
+			rest: []string{"m.alpha", "m.mid", "m.zeta"},
+		},
+		{
+			name:    "siblings out of name order are applied one by one",
+			in:      fields("m.zeta", "m.alpha", "m.mid"),
+			rest:    []string{"m.zeta"},
+			ordered: []string{"m.alpha", "m.mid"},
+		},
+		{
+			name:    "top-level fields are siblings too",
+			in:      fields("zeta", "alpha"),
+			rest:    []string{"zeta"},
+			ordered: []string{"alpha"},
+		},
+		{
+			name:    "only the group that is out of order is split",
+			in:      fields("a.x", "m.zeta", "a.y", "m.alpha"),
+			rest:    []string{"a.x", "m.zeta", "a.y"},
+			ordered: []string{"m.alpha"},
+		},
+		{
+			name: "different parents never interact",
+			in:   fields("z.a", "a.z"),
+			rest: []string{"z.a", "a.z"},
+		},
+		{
+			name: "array indexes are positions, in any order",
+			in:   fields("arr.10", "arr.2", "arr.5"),
+			rest: []string{"arr.10", "arr.2", "arr.5"},
+		},
+		{
+			name:    "an index next to a name is treated as out of order",
+			in:      fields("m.b", "m.1"),
+			rest:    []string{"m.b"},
+			ordered: []string{"m.1"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			rest, ordered := splitOrderSensitiveFields(tt.in)
+
+			assert.Equal(t, tt.rest, keysOf(rest))
+			assert.ElementsMatch(t, tt.ordered, keysOf(ordered))
+
+			if len(tt.ordered) != 0 {
+				assert.Equal(t, tt.ordered, keysOf(ordered))
+			}
+		})
+	}
+}
+
+func TestCollectUpdateOps_KeepsOrderOfNewSiblingFields(t *testing.T) {
+	t.Parallel()
+
+	event := &UpdateEvent{
+		UpdateDescription: UpdateDescription{
+			UpdatedFields: bson.D{
+				{Key: "m.zeta", Value: 1},
+				{Key: "m.alpha", Value: 2},
+				{Key: "m.mid", Value: 3},
+			},
+			RemovedFields: []string{"gone"},
+		},
+	}
+
+	ops := collectUpdateOps(event)
+
+	assert.Equal(t, []string{setOp, unsetOp}, topLevelKeys(ops.primary))
+	assert.Equal(t, bson.D{{Key: "m.zeta", Value: 1}}, findSetDoc(t, ops.primary))
+	assert.Equal(t, []bson.D{
+		{{Key: setOp, Value: bson.D{{Key: "m.alpha", Value: 2}}}},
+		{{Key: setOp, Value: bson.D{{Key: "m.mid", Value: 3}}}},
+	}, ops.followUp)
+}
